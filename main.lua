@@ -4270,34 +4270,45 @@ function Bluetooth:toggleInputWatching()
         return
     end
     
-    -- Start watching: open device, record inode, start polling
+    -- Start watching: open devices, record state, start polling
     local path = self:updateInputDevicePath()
     if not path then
         self:popup(_("No input device found."))
         return
     end
     
-    pcall(function() Device.input:close(path) end)
-    Device.input:open(path)
+    -- On MTK, open all uhid devices so EV_KEY always arrives
+    if self:isMTKDevice() then
+        self:openAllMTKInputDevices()
+    else
+        pcall(function() Device.input:close(path) end)
+        Device.input:open(path)
+    end
     
     self._watch_path = path
     self._watch_inode = (lfs.attributes(path) or {}).ino
     self._watching = true
     
+    local plugin = self
     self._poll = function()
-        if not self._watching then return end
-        local cur_inode = (lfs.attributes(self._watch_path) or {}).ino
-        if cur_inode ~= self._watch_inode then
-            local new_path = self:updateInputDevicePath()
+        if not plugin._watching then return end
+        local cur_inode = (lfs.attributes(plugin._watch_path) or {}).ino
+        if cur_inode ~= plugin._watch_inode then
+            -- Device changed â re-detect and reopen
+            local new_path = plugin:updateInputDevicePath()
             if new_path then
-                pcall(function() Device.input:close(self._watch_path) end)
-                pcall(function() Device.input:close(new_path) end)
-                pcall(function() Device.input:open(new_path) end)
-                self._watch_path = new_path
-                self._watch_inode = (lfs.attributes(new_path) or {}).ino
+                if plugin:isMTKDevice() then
+                    plugin:openAllMTKInputDevices()
+                else
+                    pcall(function() Device.input:close(plugin._watch_path) end)
+                    pcall(function() Device.input:close(new_path) end)
+                    pcall(function() Device.input:open(new_path) end)
+                end
+                plugin._watch_path = new_path
+                plugin._watch_inode = (lfs.attributes(new_path) or {}).ino
             end
         end
-        UIManager:scheduleIn(1, self._poll)
+        UIManager:scheduleIn(1, plugin._poll)
     end
     
     UIManager:scheduleIn(1, self._poll)
@@ -4466,9 +4477,20 @@ function Bluetooth:onFullBluetoothSetup()
                         UIManager:scheduleIn(1, function()
                             self:popup(_("Step 4: Refreshing device input..."), 4)
                             local status, err = pcall(function()
+                                self:updateInputDevicePath()
+                                
                                 if not self.input_device_path or self.input_device_path == "" then
                                     error("Invalid device path")
                                 end
+                                
+                                -- On MTK, open all uhid input devices so we
+                                -- always get EV_KEY from the keyboard node
+                                if self:isMTKDevice() then
+                                    local opened = self:openAllMTKInputDevices()
+                                    if #opened > 0 then return end
+                                end
+                                
+                                -- Fallback: single device
                                 Device.input:close(self.input_device_path)
                                 Device.input:open(self.input_device_path)
                             end)
