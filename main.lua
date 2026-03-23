@@ -14,6 +14,7 @@ local InputContainer = require("ui/widget/container/inputcontainer")
 local Device = require("device")
 local EventListener = require("ui/widget/eventlistener")
 local Event = require("ui/event")
+local logger = require("logger")
 
 -- local BTKeyManager = require("BTKeyManager")
 
@@ -896,6 +897,66 @@ function Bluetooth:readRawInputEvents(timeout_secs, include_all)
     end
     
     return events
+end
+
+function Bluetooth:logCurrentInputEventMode(context, timeout_secs)
+    timeout_secs = timeout_secs or 5
+    context = context or "manual"
+
+    local path = self.input_device_path
+    if not path or path == "" then
+        logger.warn("Bluetooth input mode [" .. context .. "]: no input device path")
+        return false, "no input device path"
+    end
+
+    local events = self:readRawInputEvents(timeout_secs, true)
+    local key_codes = {}
+    local scan_codes = {}
+
+    for _, evt in ipairs(events) do
+        if evt.type == 1 and evt.value == 1 then
+            key_codes[evt.code] = evt.code_name or true
+        elseif evt.type == 4 and evt.code == 4 then
+            scan_codes[string.format("0x%x", evt.value)] = true
+        end
+    end
+
+    local function sorted_list(map)
+        local items = {}
+        for key, value in pairs(map) do
+            if type(value) == "string" then
+                table.insert(items, string.format("%s(%s)", key, value))
+            else
+                table.insert(items, tostring(key))
+            end
+        end
+        table.sort(items)
+        return items
+    end
+
+    local key_list = sorted_list(key_codes)
+    local scan_list = sorted_list(scan_codes)
+
+    if #key_list > 0 then
+        logger.info("Bluetooth input mode [" .. context .. "] on " .. path .. ": EV_KEY presses detected: " .. table.concat(key_list, ", "))
+        if #scan_list > 0 then
+            logger.info("Bluetooth input mode [" .. context .. "] on " .. path .. ": MSC_SCAN values also observed: " .. table.concat(scan_list, ", "))
+        end
+        return true, "EV_KEY"
+    end
+
+    if #scan_list > 0 then
+        logger.warn("Bluetooth input mode [" .. context .. "] on " .. path .. ": scan-code-only input detected: " .. table.concat(scan_list, ", "))
+        return false, "MSC_SCAN"
+    end
+
+    if #events > 0 then
+        logger.warn("Bluetooth input mode [" .. context .. "] on " .. path .. ": no EV_KEY or MSC_SCAN button presses found in " .. #events .. " events")
+        return false, "OTHER_EVENTS"
+    end
+
+    logger.warn("Bluetooth input mode [" .. context .. "] on " .. path .. ": no input events detected")
+    return false, "NO_EVENTS"
 end
 
 --[[
@@ -3434,6 +3495,23 @@ function Bluetooth:getDiagnosticsMenu()
         end,
     })
     
+    -- Log current input event mode to crash.log
+    table.insert(diagnostics, {
+        text = "📝 " .. _("Log input event mode (5 sec)"),
+        callback = function()
+            self:popup(_("Press a few buttons now.\n\n") ..
+                _("KOReader will log whether this session is producing EV_KEY events or scan-code-only input."), 3)
+            UIManager:scheduleIn(0.5, function()
+                local has_ev_key, mode = self:logCurrentInputEventMode("diagnostics", 5)
+                if has_ev_key then
+                    self:popup(_("Input mode logged: EV_KEY detected."), 3)
+                else
+                    self:popup(_("Input mode logged: ") .. (mode or "unknown"), 3)
+                end
+            end)
+        end,
+    })
+
     -- List all input devices
     table.insert(diagnostics, {
         text = "📋 " .. _("List all input devices"),
@@ -4090,7 +4168,11 @@ function Bluetooth:onRefreshPairing()
             msg = msg .. "\n" .. _("(Default fallback)")
         end
         
-        self:popup(msg, 4)
+        self:popup(msg .. "\n\n" .. _("Press a few buttons now; input mode will be logged."), 4)
+
+        UIManager:scheduleIn(0.5, function()
+            self:logCurrentInputEventMode("refresh_pairing", 5)
+        end)
     end)
 
     if not status then
