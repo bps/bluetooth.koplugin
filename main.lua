@@ -1344,6 +1344,31 @@ function Bluetooth:connectToSavedDevice()
     
     local success, result = self:connectToDevice(mac, live_path)
     if success then
+        -- On MTK, automatically open all BT input devices after connect.
+        -- The kernel needs time to create uhid input nodes after the BT
+        -- HID connection is established, so poll with retries.
+        if self:isMTKDevice() then
+            local plugin = self
+            local attempt = 0
+            local max_attempts = 5
+            local function try_open()
+                attempt = attempt + 1
+                plugin:updateInputDevicePath()
+                local opened, errors = plugin:openAllMTKInputDevices()
+                if #opened > 0 then
+                    logger.info("Bluetooth: auto-opened " .. #opened
+                        .. " input device(s) after connect (attempt " .. attempt .. ")")
+                elseif attempt < max_attempts then
+                    -- No devices yet — kernel may still be creating them
+                    UIManager:scheduleIn(1, try_open)
+                else
+                    logger.warn("Bluetooth: no uhid input devices found after "
+                        .. max_attempts .. " attempts")
+                end
+            end
+            -- First attempt after 2s, then retry every 1s up to max_attempts
+            UIManager:scheduleIn(2, try_open)
+        end
         return true, "Connected to " .. (name or mac) .. "\n\n" .. result
     else
         return false, "Failed to connect to " .. (name or mac) .. "\n\n" .. result
@@ -1781,6 +1806,18 @@ function Bluetooth:init()
     
     -- Set input device path (with detection method tracking)
     self.input_device_path, self.input_path_is_known, self.input_path_method, self.input_path_extra = self:getInputDevicePath()
+    
+    -- On MTK, if a BT device is already connected (e.g. paired via Nickel
+    -- before launching KOReader), the uhid input node exists but KOReader
+    -- hasn't opened it. Open all uhid devices now so buttons work
+    -- immediately without needing a manual "Refresh Device Input".
+    if self:isMTKDevice() then
+        local opened = self:openAllMTKInputDevices()
+        if #opened > 0 then
+            logger.info("Bluetooth: opened " .. #opened
+                .. " input device(s) at startup")
+        end
+    end
 end
 
 function Bluetooth:addToMainMenu(menu_items)
