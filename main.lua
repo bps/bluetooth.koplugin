@@ -538,14 +538,90 @@ function Bluetooth:parseMTKDevices(dbus_output)
     return devices
 end
 
+function Bluetooth:normalizeBluetoothMAC(mac)
+    if type(mac) ~= "string" then
+        return nil
+    end
+    return mac:upper()
+end
+
+function Bluetooth:buildMTKDevicePath(mac)
+    if type(mac) ~= "string" or mac == "" then
+        return nil
+    end
+    return "/org/bluez/hci0/dev_" .. mac:gsub(":", "_"):upper()
+end
+
+function Bluetooth:getMTKDeviceByMAC(mac, paired_only)
+    local normalized_mac = self:normalizeBluetoothMAC(mac)
+    if not normalized_mac then
+        return nil
+    end
+
+    local dbus_output = self:getMTKManagedObjects()
+    local mtk_devices = self:parseMTKDevices(dbus_output)
+
+    for _, dev in ipairs(mtk_devices) do
+        if self:normalizeBluetoothMAC(dev.address) == normalized_mac and (not paired_only or dev.paired) then
+            return dev
+        end
+    end
+
+    return nil
+end
+
+function Bluetooth:getMTKDeviceProperty(device_path, property_name)
+    local cmd = string.format(
+        "dbus-send --system --print-reply --dest=com.kobo.mtk.bluedroid %s "
+        .. "org.freedesktop.DBus.Properties.Get "
+        .. "string:org.bluez.Device1 string:%s",
+        device_path,
+        property_name
+    )
+    return self:executeCommandWithTimeout(cmd, 5)
+end
+
+function Bluetooth:isMTKDeviceConnected(device_path)
+    local result = self:getMTKDeviceProperty(device_path, "Connected")
+    return result:match("boolean%s+true") ~= nil, result
+end
+
+function Bluetooth:refreshMTKDeviceDiscovery(duration_secs)
+    duration_secs = duration_secs or 2
+
+    local started = self:startMTKDiscovery()
+    if not started then
+        return false, "Failed to start MTK discovery refresh"
+    end
+
+    os.execute(string.format("sleep %d", duration_secs))
+    self:stopMTKDiscovery()
+    return true, "MTK discovery refreshed"
+end
+
 function Bluetooth:connectMTKDevice(device_path)
     -- Connect to a Bluetooth device on MTK via D-Bus
     local cmd = string.format(
         "dbus-send --system --print-reply --dest=com.kobo.mtk.bluedroid %s org.bluez.Device1.Connect",
         device_path
     )
-    local result = os.execute(cmd)
-    return result == 0
+    local result = self:executeCommandWithTimeout(cmd, 12)
+
+    local success = result ~= nil
+        and result ~= ""
+        and result:match("Error org%.bluez") == nil
+        and result:match("Failed to execute") == nil
+        and result:match("timed out") == nil
+
+    if success then
+        local connected, verify_result = self:isMTKDeviceConnected(device_path)
+        if not connected then
+            success = false
+            result = (result or "") .. "\n" .. (verify_result or "")
+        end
+    end
+
+    return success, result
 end
 
 function Bluetooth:disconnectMTKDevice(device_path)
@@ -567,8 +643,13 @@ function Bluetooth:trustMTKDevice(device_path, trusted)
         .. "string:org.bluez.Device1 string:Trusted variant:boolean:%s",
         device_path, trust_str
     )
-    local result = os.execute(cmd)
-    return result == 0
+    local result = self:executeCommandWithTimeout(cmd, 5)
+    local success = result ~= nil
+        and result ~= ""
+        and result:match("Error org%.bluez") == nil
+        and result:match("Failed to execute") == nil
+        and result:match("timed out") == nil
+    return success, result
 end
 
 function Bluetooth:removeMTKDevice(device_path)
@@ -1044,18 +1125,92 @@ end
 function Bluetooth:connectToDevice(mac, device_path)
     -- Connect to a specific device by MAC address
     if self:isMTKDevice() then
-        -- MTK: use D-Bus to connect
-        -- If device_path not provided, construct it from MAC
-        if not device_path then
-            local mac_underscore = mac:gsub(":", "_")
-            device_path = "/org/bluez/hci0/dev_" .. mac_underscore
+        local details = {}
+        local normalized_mac = self:normalizeBluetoothMAC(mac)
+
+        local function add_detail(line)
+            if line and line ~= "" then
+                table.insert(details, line)
+            end
         end
-        local success = self:connectMTKDevice(device_path)
-        if success then
-            return true, "Connected via D-Bus"
+
+        local live_device = self:getMTKDeviceByMAC(normalized_mac, true)
+        if live_device then
+            device_path = live_device.path
+            add_detail(string.format(
+                "Resolved paired MTK device: %s (%s)",
+                live_device.name ~= "" and live_device.name or normalized_mac,
+                live_device.path
+            ))
+            add_detail(string.format(
+                "State before connect: paired=%s trusted=%s connected=%s",
+                tostring(live_device.paired),
+                tostring(live_device.trusted),
+                tostring(live_device.connected)
+            ))
         else
-            return false, "D-Bus connection failed"
+            add_detail("Paired MTK device not found in D-Bus objects before discovery refresh.")
         end
+
+        local refresh_success, refresh_result = self:refreshMTKDeviceDiscovery(2)
+        add_detail(refresh_result)
+        if not refresh_success then
+            add_detail("Continuing without discovery refresh.")
+        end
+
+        local refreshed_device = self:getMTKDeviceByMAC(normalized_mac, false)
+        if refreshed_device then
+            live_device = refreshed_device
+            device_path = live_device.path
+            add_detail(string.format(
+                "Resolved MTK device after discovery: %s (%s)",
+                live_device.name ~= "" and live_device.name or normalized_mac,
+                live_device.path
+            ))
+            add_detail(string.format(
+                "State after discovery: paired=%s trusted=%s connected=%s",
+                tostring(live_device.paired),
+                tostring(live_device.trusted),
+                tostring(live_device.connected)
+            ))
+        else
+            add_detail("MTK device still not found after discovery refresh.")
+        end
+
+        if not device_path then
+            device_path = self:buildMTKDevicePath(normalized_mac)
+            add_detail("Falling back to constructed MTK device path: " .. (device_path or "(nil)"))
+        end
+
+        if live_device and live_device.connected then
+            add_detail("Device already reports Connected=true.")
+            return true, table.concat(details, "\n")
+        end
+
+        if live_device == nil or not live_device.trusted then
+            local trust_success, trust_result = self:trustMTKDevice(device_path, true)
+            add_detail(trust_success and "Set Trusted=true before connect." or "Failed to set Trusted=true before connect.")
+            add_detail(trust_result)
+        else
+            add_detail("Device already trusted.")
+        end
+
+        local success, result = self:connectMTKDevice(device_path)
+        add_detail(result)
+
+        if success then
+            add_detail("Connected via MTK D-Bus.")
+            return true, table.concat(details, "\n")
+        end
+
+        local connected, verify_result = self:isMTKDeviceConnected(device_path)
+        add_detail(verify_result)
+        if connected then
+            add_detail("MTK device reported Connected=true after connect verification.")
+            return true, table.concat(details, "\n")
+        end
+
+        return false, table.concat(details, "\n")
     end
     
     -- i.MX6: use bluetoothctl
@@ -1070,10 +1225,23 @@ function Bluetooth:connectToSavedDevice()
     if not mac then
         return false, "No device saved. Please scan and select a device first."
     end
+
+    local live_path = nil
+    if self:isMTKDevice() then
+        for _, device in ipairs(self:getPairedDevices()) do
+            if self:normalizeBluetoothMAC(device.mac) == self:normalizeBluetoothMAC(mac) then
+                live_path = device.path
+                if device.name and device.name ~= "" then
+                    name = device.name
+                end
+                break
+            end
+        end
+    end
     
-    local success, result = self:connectToDevice(mac)
+    local success, result = self:connectToDevice(mac, live_path)
     if success then
-        return true, "Connected to " .. (name or mac)
+        return true, "Connected to " .. (name or mac) .. "\n\n" .. result
     else
         return false, "Failed to connect to " .. (name or mac) .. "\n\n" .. result
     end
