@@ -3591,6 +3591,94 @@ function Bluetooth:getDiagnosticsMenu()
         end,
     })
 
+    -- MTK: Show all Bluetooth HID input devices (multi-device investigation)
+    if self:isMTKDevice() then
+        table.insert(diagnostics, {
+            text = "🔎 " .. _("MTK: BT input device survey"),
+            callback = function()
+                local bt_devices = self:detectMTKBluetoothInputDevices()
+                if #bt_devices == 0 then
+                    self:popup(_("No Bluetooth HID (uhid) input devices found.\n\n") ..
+                        _("Is a Bluetooth device connected?"), 5)
+                    return
+                end
+                
+                local lines = {}
+                table.insert(lines, string.format("Found %d uhid input device(s):\n", #bt_devices))
+                
+                for i, dev in ipairs(bt_devices) do
+                    table.insert(lines, string.format("── Device %d: %s ──", i, dev.path))
+                    table.insert(lines, "  Name: " .. (dev.name or "(unknown)"))
+                    
+                    -- Read capability bits to distinguish keyboard vs consumer
+                    local ev_bits = ""
+                    local ev_handle = io.popen("cat /sys/class/input/event" .. dev.event_num .. "/device/capabilities/ev 2>/dev/null")
+                    if ev_handle then
+                        ev_bits = ev_handle:read("*l") or ""
+                        ev_handle:close()
+                    end
+                    
+                    local key_bits = ""
+                    local key_handle = io.popen("cat /sys/class/input/event" .. dev.event_num .. "/device/capabilities/key 2>/dev/null")
+                    if key_handle then
+                        key_bits = key_handle:read("*l") or ""
+                        key_handle:close()
+                    end
+                    
+                    table.insert(lines, "  EV caps: " .. ev_bits)
+                    table.insert(lines, "  KEY caps: " .. (key_bits:sub(1, 40) .. (#key_bits > 40 and "..." or "")))
+                    
+                    -- Quick heuristic: large KEY bitmap = keyboard, small = consumer
+                    local key_len = #key_bits:gsub("%s", "")
+                    if key_len > 20 then
+                        table.insert(lines, "  → Likely KEYBOARD device")
+                    elseif key_len > 0 then
+                        table.insert(lines, "  → Likely CONSUMER/SYSTEM device")
+                    else
+                        table.insert(lines, "  → No KEY capability")
+                    end
+                    table.insert(lines, "")
+                end
+                
+                local current = self.input_device_path
+                table.insert(lines, "Current plugin device: " .. (current or "(none)"))
+                
+                if #bt_devices > 1 then
+                    table.insert(lines, "")
+                    table.insert(lines, "⚠ MULTIPLE devices found!")
+                    table.insert(lines, "Use 'Open all BT devices' to open all of them.")
+                    table.insert(lines, "This may fix missing EV_KEY events.")
+                end
+                
+                self:popup(table.concat(lines, "\n"), 25)
+            end,
+        })
+        
+        -- Open all BT input devices at once
+        table.insert(diagnostics, {
+            text = "📂 " .. _("Open all BT input devices"),
+            callback = function()
+                local opened, errors = self:openAllMTKInputDevices()
+                
+                if #opened == 0 and #errors > 0 then
+                    self:popup(_("No Bluetooth HID devices found.\n\n") .. table.concat(errors, "\n"), 5)
+                    return
+                end
+                
+                local msg = string.format("Opened %d BT input device(s):\n\n", #opened)
+                for _, dev in ipairs(opened) do
+                    msg = msg .. "✓ " .. dev.path .. " (" .. (dev.name or "?") .. ")\n"
+                end
+                for _, e in ipairs(errors) do
+                    msg = msg .. "✗ " .. e .. "\n"
+                end
+                msg = msg .. "\nPress buttons to test. EV_KEY should now work\nif the keyboard device was previously missed."
+                
+                self:popup(msg, 10)
+            end,
+        })
+    end
+    
     -- List all input devices
     table.insert(diagnostics, {
         text = "📋 " .. _("List all input devices"),
