@@ -729,7 +729,6 @@ function Bluetooth:findMTKInputDeviceByName(device_name)
     return nil
 end
 
-
 function Bluetooth:openAllMTKInputDevices()
     -- Open ALL uhid-backed Bluetooth input devices on MTK.
     -- The 8BitDo in keyboard mode creates multiple input nodes
@@ -4320,19 +4319,39 @@ function Bluetooth:onRefreshPairing()
             error("Invalid device path")
         end
 
-        Device.input:close(path) -- Close the input using the high-level parameter
-        Device.input:open(path)  -- Reopen the input using the high-level parameter
+        -- On MTK devices, open ALL uhid-backed input devices to ensure
+        -- we get EV_KEY events from the keyboard node even when multiple
+        -- nodes exist (keyboard + consumer + system control).
+        local opened, open_errors
+        if self:isMTKDevice() then
+            opened, open_errors = self:openAllMTKInputDevices()
+        end
+
+        if not opened or #opened == 0 then
+            -- Fallback: open the single detected path (i.MX6 or MTK with no uhid devices yet)
+            Device.input:close(path)
+            Device.input:open(path)
+            opened = {{ path = path }}
+        end
         
         -- Build informative message
-        local msg = _("Input device opened: ") .. path
-        if method == "bt_name_match" then
-            msg = msg .. "\n" .. _("(Matched by Bluetooth device name: ") .. (extra or "?") .. ")"
-        elseif method == "device_model" then
-            msg = msg .. "\n" .. _("(Known path for ") .. (extra or Device.model) .. ")"
-        elseif method == "highest_event" then
-            msg = msg .. "\n" .. _("(Best guess: highest event number)")
+        local msg
+        if #opened > 1 then
+            msg = string.format(_("Opened %d BT input devices:\n"), #opened)
+            for _, dev in ipairs(opened) do
+                msg = msg .. "  • " .. dev.path .. " (" .. (dev.name or "?") .. ")\n"
+            end
         else
-            msg = msg .. "\n" .. _("(Default fallback)")
+            msg = _("Input device opened: ") .. path
+            if method == "bt_name_match" then
+                msg = msg .. "\n" .. _("(Matched by Bluetooth device name: ") .. (extra or "?") .. ")"
+            elseif method == "device_model" then
+                msg = msg .. "\n" .. _("(Known path for ") .. (extra or Device.model) .. ")"
+            elseif method == "highest_event" then
+                msg = msg .. "\n" .. _("(Best guess: highest event number)")
+            else
+                msg = msg .. "\n" .. _("(Default fallback)")
+            end
         end
         
         self:popup(msg .. "\n\n" .. _("Press a few buttons now; input mode will be logged."), 4)
@@ -4382,7 +4401,7 @@ function Bluetooth:toggleInputWatching()
         if not plugin._watching then return end
         local cur_inode = (lfs.attributes(plugin._watch_path) or {}).ino
         if cur_inode ~= plugin._watch_inode then
-            -- Device changed â re-detect and reopen
+            -- Device changed — re-detect and reopen
             local new_path = plugin:updateInputDevicePath()
             if new_path then
                 if plugin:isMTKDevice() then
@@ -4520,6 +4539,9 @@ function Bluetooth:onFullBluetoothSetup()
         return
     end
     
+    -- Remember whether WiFi was already on so we don't disable it later
+    local wifi_was_on = self:isWifiEnabled()
+    
     -- Step 1: Enable WiFi
     self:popup(_("Step 1: Enabling WiFi..."), 4)
     local success, message = self:enableWifi()
@@ -4587,23 +4609,28 @@ function Bluetooth:onFullBluetoothSetup()
                                 UIManager:scheduleIn(1, function()
                                     self:popup(_("✓ Device input refreshed"), 2)
                                     
-                                    -- Step 5: Disable WiFi
-                                    UIManager:scheduleIn(1, function()
-                                        self:popup(_("Step 5: Disabling WiFi..."), 4)
-                                        local wifi_success, wifi_message = self:disableWifi()
-                                        
-                                        if wifi_success then
-                                            UIManager:scheduleIn(1, function()
-                                                self:popup(_("✓ All done! Bluetooth ready, WiFi disabled."), 4)
-                                            end)
-                                        else
-                                            self:popup(_("WiFi disable warning: ") .. wifi_message, 4)
-                                            -- Still show success since Bluetooth is working
-                                            UIManager:scheduleIn(1, function()
-                                                self:popup(_("✓ Bluetooth ready (WiFi may still be on)"), 4)
-                                            end)
-                                        end
-                                    end)
+                                    -- Step 5: Disable WiFi (only if we turned it on)
+                                    if wifi_was_on then
+                                        UIManager:scheduleIn(1, function()
+                                            self:popup(_("✓ All done! Bluetooth ready, WiFi left on."), 4)
+                                        end)
+                                    else
+                                        UIManager:scheduleIn(1, function()
+                                            self:popup(_("Step 5: Disabling WiFi..."), 4)
+                                            local wifi_success, wifi_message = self:disableWifi()
+                                            
+                                            if wifi_success then
+                                                UIManager:scheduleIn(1, function()
+                                                    self:popup(_("✓ All done! Bluetooth ready, WiFi disabled."), 4)
+                                                end)
+                                            else
+                                                self:popup(_("WiFi disable warning: ") .. wifi_message, 4)
+                                                UIManager:scheduleIn(1, function()
+                                                    self:popup(_("✓ Bluetooth ready (WiFi may still be on)"), 4)
+                                                end)
+                                            end
+                                        end)
+                                    end
                                 end)
                             else
                                 self:popup(_("Error refreshing input: ") .. err, 4)
