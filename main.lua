@@ -729,6 +729,48 @@ function Bluetooth:findMTKInputDeviceByName(device_name)
     return nil
 end
 
+
+function Bluetooth:openAllMTKInputDevices()
+    -- Open ALL uhid-backed Bluetooth input devices on MTK.
+    -- The 8BitDo in keyboard mode creates multiple input nodes
+    -- (keyboard + consumer + system control). The kernel assigns
+    -- EV_KEY translation to only one of them; opening all ensures
+    -- we always receive EV_KEY events regardless of node ordering.
+    -- Returns: list of opened paths, list of errors
+    if not self:isMTKDevice() then
+        return {}, {"Not an MTK device"}
+    end
+    
+    local bt_devices = self:detectMTKBluetoothInputDevices()
+    if #bt_devices == 0 then
+        return {}, {"No uhid input devices found"}
+    end
+    
+    local opened = {}
+    local errors = {}
+    
+    for _, dev in ipairs(bt_devices) do
+        pcall(function() Device.input:close(dev.path) end)
+        local ok, err = pcall(function() Device.input:open(dev.path) end)
+        if ok then
+            table.insert(opened, dev)
+            logger.info("Bluetooth: opened MTK input device " .. dev.path
+                .. " (" .. (dev.name or "?") .. ")")
+        else
+            table.insert(errors, dev.path .. ": " .. tostring(err))
+            logger.warn("Bluetooth: failed to open MTK input device " .. dev.path
+                .. ": " .. tostring(err))
+        end
+    end
+    
+    -- Also set the primary path to the first opened device
+    if #opened > 0 then
+        self.input_device_path = opened[1].path
+    end
+    
+    return opened, errors
+end
+
 -- Common Linux input event key codes for reference
 Bluetooth.key_code_names = {
     -- Standard keys
