@@ -1484,6 +1484,7 @@ function Bluetooth:onDispatcherRegisterActions()
     Dispatcher:registerAction("refresh_pairing_action", {category="none", event="RefreshPairing", title=_("Refresh Device Input"), general=true})
     Dispatcher:registerAction("toggle_input_watching_action", {category="none", event="ToggleInputWatching", title=_("Toggle Input Watching"), general=true})
     Dispatcher:registerAction("connect_to_device_action", {category="none", event="ConnectToDevice", title=_("Connect to Device"), general=true})
+    Dispatcher:registerAction("bt_status_action", {category="none", event="BTStatus", title=_("Bluetooth Status"), general=true})
     Dispatcher:registerAction("full_bluetooth_setup_action", {category="none", event="BTFullBluetoothSetup", title=_("Full Bluetooth Setup"), general=true})
     Dispatcher:registerAction("wifi_up_and_bluetooth_on_action", {category="none", event="BTWifiUpAndBluetoothOn", title=_("WiFi Up & Bluetooth On"), general=true})
 end
@@ -1514,6 +1515,7 @@ function Bluetooth:registerKeyEvents()
 	
 	-- Bluetooth setup
 	self.key_events.BTFullBluetoothSetup = { { "BTFullBluetoothSetup" }, event = "BTFullBluetoothSetup" }
+	self.key_events.BTStatus = { { "BTStatus" }, event = "BTStatus" }
 	self.key_events.BTWifiUpAndBluetoothOn = { { "BTWifiUpAndBluetoothOn" }, event = "BTWifiUpAndBluetoothOn" }
 	
 	-- Screen refresh
@@ -1675,6 +1677,134 @@ function Bluetooth:onResume()
             end
         end)
     end
+end
+
+function Bluetooth:isBTStackWedged()
+    -- Check for signs that the MTK BT stack is wedged after a bad
+    -- suspend cycle. The telltale sign is multiple "kernel refused
+    -- to enter suspend" entries in the crash log since last reboot.
+    -- Only checks entries since boot (using /proc/uptime to compute
+    -- boot time) so a reboot clears the warning.
+    local uptime_file = io.open("/proc/uptime", "r")
+    if not uptime_file then return false, 0 end
+    local uptime_str = uptime_file:read("*l")
+    uptime_file:close()
+    local uptime = tonumber(uptime_str:match("^([%d%.]+)")) or 0
+    local boot_epoch = os.time() - math.floor(uptime)
+    -- Format as crash log timestamp: MM/DD/YY-HH:MM:SS
+    local boot_ts = os.date("%m/%d/%y-%H:%M:%S", boot_epoch)
+    
+    local handle = io.popen(string.format(
+        "awk '$0 >= \"%s\" && /kernel refused to enter suspend/' "
+        .. "/mnt/onboard/.adds/koreader/crash.log 2>/dev/null | wc -l",
+        boot_ts
+    ))
+    if not handle then return false, 0 end
+    local count = tonumber(handle:read("*l")) or 0
+    handle:close()
+    return count >= 3, count
+end
+
+function Bluetooth:showStatusPanel()
+    local lines = {}
+    
+    -- WiFi
+    local wifi_on = self:isWifiEnabled()
+    table.insert(lines, (wifi_on and "✓" or "✗") .. " WiFi: " .. (wifi_on and "on" or "off"))
+    
+    -- Bluetooth
+    local bt_on = self:isBluetoothOn()
+    table.insert(lines, (bt_on and "✓" or "✗") .. " Bluetooth: " .. (bt_on and "on" or "off"))
+    
+    -- Device connection
+    local saved_mac, saved_name = self:getSavedDeviceMAC()
+    if saved_mac and bt_on and self:isMTKDevice() then
+        local device_path = self:buildMTKDevicePath(saved_mac)
+        if device_path then
+            local connected, _ = self:isMTKDeviceConnected(device_path)
+            local display_name = saved_name or saved_mac
+            table.insert(lines, (connected and "✓" or "✗") .. " " .. display_name .. ": "
+                .. (connected and "connected" or "not connected"))
+        end
+    elseif saved_mac then
+        table.insert(lines, "· " .. (saved_name or saved_mac) .. ": " .. (bt_on and "unknown" or "BT off"))
+    else
+        table.insert(lines, "· No saved device")
+    end
+    
+    -- Input devices
+    local bt_devices = {}
+    if self:isMTKDevice() then
+        bt_devices = self:detectMTKBluetoothInputDevices()
+    end
+    if #bt_devices > 0 then
+        for _, dev in ipairs(bt_devices) do
+            table.insert(lines, "✓ Input: " .. dev.path .. " (" .. (dev.name or "?") .. ")")
+        end
+    else
+        table.insert(lines, "✗ Input: no BT input devices")
+    end
+    
+    -- BT stack health
+    if self:isMTKDevice() then
+        local wedged, fail_count = self:isBTStackWedged()
+        if wedged then
+            table.insert(lines, "")
+            table.insert(lines, "⚠ BT stack may be wedged (" .. fail_count .. " suspend failures)")
+            table.insert(lines, "  Reboot recommended")
+        end
+    end
+    
+    -- Poller
+    table.insert(lines, "")
+    if self._uhid_poll_active then
+        table.insert(lines, "⟳ Auto-reconnect: scanning...")
+    else
+        table.insert(lines, "· Auto-reconnect: idle")
+    end
+    
+    local ButtonDialog = require("ui/widget/buttondialog")
+    local button_dialog
+    button_dialog = ButtonDialog:new{
+        title = table.concat(lines, "\n"),
+        buttons = {
+            {
+                {
+                    text = self._uhid_poll_active and _("Restart scanning") or _("Start scanning"),
+                    enabled = bt_on,
+                    callback = function()
+                        UIManager:close(button_dialog)
+                        
+                        -- If controller is already connected, just open its devices
+                        local bt_devs = self:isMTKDevice() and self:detectMTKBluetoothInputDevices() or {}
+                        if #bt_devs > 0 then
+                            self:updateInputDevicePath()
+                            self:openAllMTKInputDevices()
+                            self:popup(_("Device already connected — input devices opened."), 3)
+                            return
+                        end
+                        
+                        self:stopUhidPoll()
+                        self:startUhidPoll()
+                        self:popup(_("Scanning for device (60s)..."), 2)
+                    end,
+                },
+            },
+            {
+                {
+                    text = _("OK"),
+                    callback = function()
+                        UIManager:close(button_dialog)
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(button_dialog)
+end
+
+function Bluetooth:onBTStatus()
+    self:showStatusPanel()
 end
 
 function Bluetooth:onBTFullBluetoothSetup()
@@ -1974,6 +2104,12 @@ function Bluetooth:addToMainMenu(menu_items)
         text = _("Bluetooth"),
         sorting_hint = "network",
         sub_item_table = {
+            {
+                text = _("Status"),
+                callback = function()
+                    self:showStatusPanel()
+                end,
+            },
             {
                 text = _("Full Setup (WiFi + BT + Connect + Refresh)"),
                 callback = function()
