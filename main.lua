@@ -1426,6 +1426,23 @@ function Bluetooth:connectToSavedDevice()
                 break
             end
         end
+        -- If the saved name is still a MAC address, try to resolve
+        -- the friendly name from D-Bus
+        if name and name:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") then
+            local device_path = self:buildMTKDevicePath(mac)
+            if device_path then
+                local result = self:getMTKDeviceProperty(device_path, "Name")
+                local dbus_name = result and result:match('variant%s+string "([^"]+)"')
+                if dbus_name and dbus_name ~= "" then
+                    name = dbus_name
+                end
+            end
+        end
+        -- Persist the resolved name if it changed
+        local _, saved_name = self:getSavedDeviceMAC()
+        if name ~= saved_name then
+            self:saveDeviceMAC(mac, name)
+        end
     end
     
     local success, result = self:connectToDevice(mac, live_path)
