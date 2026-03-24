@@ -791,17 +791,24 @@ function Bluetooth:startUhidPoll()
     
     self._uhid_poll_active = true
     
-    -- Ensure device is trusted so the stack auto-connects
+    -- Ensure device is trusted and enable page scan in the background
     local device_path = self:buildMTKDevicePath(mac)
     if device_path then
-        self:trustMTKDevice(device_path, true)
+        os.execute(string.format(
+            "dbus-send --system --print-reply --dest=com.kobo.mtk.bluedroid %s "
+            .. "org.freedesktop.DBus.Properties.Set "
+            .. "string:org.bluez.Device1 string:Trusted variant:boolean:true "
+            .. "> /dev/null 2>&1 &",
+            device_path
+        ))
     end
     
     -- Enable page scan so the device can reconnect to us
-    self:executeCommand(
+    os.execute(
         "dbus-send --system --print-reply --dest=com.kobo.mtk.bluedroid "
         .. "/org/bluez/hci0 org.freedesktop.DBus.Properties.Set "
-        .. "string:org.bluez.Adapter1 string:Discoverable variant:boolean:true"
+        .. "string:org.bluez.Adapter1 string:Discoverable variant:boolean:true "
+        .. "> /dev/null 2>&1 &"
     )
     
     local plugin = self
@@ -843,10 +850,11 @@ function Bluetooth:stopUhidPoll()
     if self._uhid_poll_active then
         logger.info("Bluetooth: auto-reconnect polling stopped")
         -- Disable discoverable to save power and hide from other devices
-        self:executeCommand(
+        os.execute(
             "dbus-send --system --print-reply --dest=com.kobo.mtk.bluedroid "
             .. "/org/bluez/hci0 org.freedesktop.DBus.Properties.Set "
-            .. "string:org.bluez.Adapter1 string:Discoverable variant:boolean:false"
+            .. "string:org.bluez.Adapter1 string:Discoverable variant:boolean:false "
+            .. "> /dev/null 2>&1 &"
         )
     end
     self._uhid_poll_active = false
@@ -1694,16 +1702,23 @@ function Bluetooth:onResume()
         logger.info("Bluetooth: restoring BT after resume (MTK)")
         self._bt_was_on_before_suspend = false
         
-        -- Schedule with a delay to let the system settle after wake
-        UIManager:scheduleIn(2, function()
-            local result = self:turnOnBluetoothCommands()
+        -- Run BT power-on in the background to avoid blocking the UI.
+        -- The D-Bus calls (On + Powered=true) can take 1-3 seconds.
+        os.execute(
+            "("
+            .. self.mtk_dbus.cmd_on .. " > /dev/null 2>&1; "
+            .. "sleep 1; "
+            .. self.mtk_dbus.cmd_power_on .. " > /dev/null 2>&1"
+            .. ") &"
+        )
+        
+        -- Check result and start poller after the commands finish
+        UIManager:scheduleIn(4, function()
             if self:isBluetoothOn() then
                 logger.info("Bluetooth: BT restored after resume")
-                -- Start polling — sets Discoverable=true so the device
-                -- can reconnect to us without active discovery scans
                 self:startUhidPoll()
             else
-                logger.warn("Bluetooth: failed to restore BT after resume: " .. (result or ""))
+                logger.warn("Bluetooth: failed to restore BT after resume")
             end
         end)
     end
