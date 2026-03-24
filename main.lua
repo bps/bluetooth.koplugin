@@ -32,6 +32,7 @@ local Bluetooth = InputContainer:extend{
     _watch_path = nil,
     _watch_inode = nil,
     _uhid_poll_active = false,
+    _disconnect_monitor_active = false,
 }
 
 -- Input device paths per device model
@@ -609,6 +610,11 @@ function Bluetooth:connectMTKDevice(device_path)
     )
     local result = self:executeCommandWithTimeout(cmd, 12)
 
+    -- AlreadyConnected is a success, not an error
+    if result and result:match("org%.bluez%.Error%.AlreadyConnected") then
+        return true, result
+    end
+
     local success = result ~= nil
         and result ~= ""
         and result:match("Error org%.bluez") == nil
@@ -772,11 +778,11 @@ function Bluetooth:openAllMTKInputDevices()
 end
 
 function Bluetooth:startUhidPoll()
-    -- Poll for the saved BT device to reconnect. The MTK Bluedroid
-    -- stack auto-reconnects trusted paired devices during discovery,
-    -- so we run brief discovery scans until a uhid device appears.
-    -- Stops after 60 seconds to avoid draining the battery if the
-    -- controller is off (it sleeps after ~30s without a connection).
+    -- Enable the adapter to accept reconnections from bonded HID
+    -- devices. Setting Discoverable=true enables page scan, which
+    -- lets the device initiate reconnection without active discovery.
+    -- We then poll for the uhid input node to appear and open it.
+    -- Stops after 60 seconds to avoid leaving the adapter discoverable.
     if not self:isMTKDevice() then return end
     if self._uhid_poll_active then return end
     
@@ -785,11 +791,18 @@ function Bluetooth:startUhidPoll()
     
     self._uhid_poll_active = true
     
-    -- Ensure device is trusted so the stack auto-connects during discovery
+    -- Ensure device is trusted so the stack auto-connects
     local device_path = self:buildMTKDevicePath(mac)
     if device_path then
         self:trustMTKDevice(device_path, true)
     end
+    
+    -- Enable page scan so the device can reconnect to us
+    self:executeCommand(
+        "dbus-send --system --print-reply --dest=com.kobo.mtk.bluedroid "
+        .. "/org/bluez/hci0 org.freedesktop.DBus.Properties.Set "
+        .. "string:org.bluez.Adapter1 string:Discoverable variant:boolean:true"
+    )
     
     local plugin = self
     local start_time = os.time()
@@ -798,7 +811,7 @@ function Bluetooth:startUhidPoll()
     local function poll()
         if not plugin._uhid_poll_active then return end
         
-        -- Time limit — stop scanning to save battery
+        -- Time limit
         if os.time() - start_time > max_duration then
             logger.info("Bluetooth: auto-reconnect timed out after "
                 .. max_duration .. "s")
@@ -819,42 +832,64 @@ function Bluetooth:startUhidPoll()
             end
         end
         
-        -- Run a brief discovery scan — on MTK, this triggers
-        -- auto-reconnect for trusted paired devices
-        plugin:startMTKDiscovery()
-        UIManager:scheduleIn(3, function()
-            plugin:stopMTKDiscovery()
-            
-            if not plugin._uhid_poll_active then return end
-            
-            -- Check again after discovery
-            local devs = plugin:detectMTKBluetoothInputDevices()
-            if #devs > 0 then
-                plugin:updateInputDevicePath()
-                local opened = plugin:openAllMTKInputDevices()
-                if #opened > 0 then
-                    logger.info("Bluetooth: device connected via discovery, opened "
-                        .. #opened .. " input device(s)")
-                    plugin:stopUhidPoll()
-                    return
-                end
-            end
-            
-            -- Schedule next attempt — keep it tight since the
-            -- device sleeps after ~30s without a connection
-            UIManager:scheduleIn(2, poll)
-        end)
+        UIManager:scheduleIn(2, poll)
     end
     
     UIManager:scheduleIn(2, poll)
-    logger.info("Bluetooth: auto-reconnect polling started")
+    logger.info("Bluetooth: auto-reconnect polling started (discoverable)")
 end
 
 function Bluetooth:stopUhidPoll()
     if self._uhid_poll_active then
         logger.info("Bluetooth: auto-reconnect polling stopped")
+        -- Disable discoverable to save power and hide from other devices
+        self:executeCommand(
+            "dbus-send --system --print-reply --dest=com.kobo.mtk.bluedroid "
+            .. "/org/bluez/hci0 org.freedesktop.DBus.Properties.Set "
+            .. "string:org.bluez.Adapter1 string:Discoverable variant:boolean:false"
+        )
     end
     self._uhid_poll_active = false
+    -- Start monitoring for disconnection
+    self:startDisconnectMonitor()
+end
+
+function Bluetooth:startDisconnectMonitor()
+    -- After a device connects, monitor for disconnection (device
+    -- powered off or out of range). If the uhid node disappears,
+    -- restart the auto-reconnect poller.
+    if not self:isMTKDevice() then return end
+    if self._disconnect_monitor_active then return end
+    
+    self._disconnect_monitor_active = true
+    
+    local plugin = self
+    local function monitor()
+        if not plugin._disconnect_monitor_active then return end
+        
+        -- If BT was turned off, stop monitoring
+        if not plugin.is_bluetooth_on then
+            plugin._disconnect_monitor_active = false
+            return
+        end
+        
+        local devices = plugin:detectMTKBluetoothInputDevices()
+        if #devices == 0 and not plugin._uhid_poll_active then
+            -- Device disconnected — restart auto-reconnect
+            logger.info("Bluetooth: device disconnected, restarting auto-reconnect")
+            plugin._disconnect_monitor_active = false
+            plugin:startUhidPoll()
+            return
+        end
+        
+        UIManager:scheduleIn(5, monitor)
+    end
+    
+    UIManager:scheduleIn(5, monitor)
+end
+
+function Bluetooth:stopDisconnectMonitor()
+    self._disconnect_monitor_active = false
 end
 
 -- Common Linux input event key codes for reference
@@ -1653,7 +1688,8 @@ function Bluetooth:onSuspend()
 end
 
 function Bluetooth:onResume()
-    -- If we turned BT off before suspend, turn it back on and reconnect
+    -- If we turned BT off before suspend, turn it back on and let
+    -- the auto-reconnect poller handle reconnection via Discoverable
     if self._bt_was_on_before_suspend then
         logger.info("Bluetooth: restoring BT after resume (MTK)")
         self._bt_was_on_before_suspend = false
@@ -1663,15 +1699,9 @@ function Bluetooth:onResume()
             local result = self:turnOnBluetoothCommands()
             if self:isBluetoothOn() then
                 logger.info("Bluetooth: BT restored after resume")
-                -- Start polling for device auto-reconnect
+                -- Start polling — sets Discoverable=true so the device
+                -- can reconnect to us without active discovery scans
                 self:startUhidPoll()
-                -- Try to reconnect to saved device
-                local mac, name = self:getSavedDeviceMAC()
-                if mac then
-                    UIManager:scheduleIn(1, function()
-                        self:connectToSavedDevice()
-                    end)
-                end
             else
                 logger.warn("Bluetooth: failed to restore BT after resume: " .. (result or ""))
             end
@@ -4557,8 +4587,9 @@ function Bluetooth:onBluetoothOff()
 end
 
 function Bluetooth:turnOffBluetooth()
-    -- Stop polling for new devices
+    -- Stop polling and monitoring
     self:stopUhidPoll()
+    self:stopDisconnectMonitor()
     
     -- Check if we're on an MTK device - use D-Bus instead
     if self:isMTKDevice() then
