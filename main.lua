@@ -806,13 +806,13 @@ function Bluetooth:startUhidPoll()
             return
         end
         
-        -- Check if uhid devices appeared (controller reconnected)
+        -- Check if uhid devices appeared (device reconnected)
         local devices = plugin:detectMTKBluetoothInputDevices()
         if #devices > 0 then
             plugin:updateInputDevicePath()
             local opened = plugin:openAllMTKInputDevices()
             if #opened > 0 then
-                logger.info("Bluetooth: controller auto-connected, opened "
+                logger.info("Bluetooth: device auto-connected, opened "
                     .. #opened .. " input device(s)")
                 plugin:stopUhidPoll()
                 return
@@ -833,7 +833,7 @@ function Bluetooth:startUhidPoll()
                 plugin:updateInputDevicePath()
                 local opened = plugin:openAllMTKInputDevices()
                 if #opened > 0 then
-                    logger.info("Bluetooth: controller connected via discovery, opened "
+                    logger.info("Bluetooth: device connected via discovery, opened "
                         .. #opened .. " input device(s)")
                     plugin:stopUhidPoll()
                     return
@@ -841,7 +841,7 @@ function Bluetooth:startUhidPoll()
             end
             
             -- Schedule next attempt — keep it tight since the
-            -- controller sleeps after ~30s without a connection
+            -- device sleeps after ~30s without a connection
             UIManager:scheduleIn(2, poll)
         end)
     end
@@ -1484,8 +1484,8 @@ function Bluetooth:onDispatcherRegisterActions()
     Dispatcher:registerAction("refresh_pairing_action", {category="none", event="RefreshPairing", title=_("Refresh Device Input"), general=true})
     Dispatcher:registerAction("toggle_input_watching_action", {category="none", event="ToggleInputWatching", title=_("Toggle Input Watching"), general=true})
     Dispatcher:registerAction("connect_to_device_action", {category="none", event="ConnectToDevice", title=_("Connect to Device"), general=true})
-    Dispatcher:registerAction("bt_status_action", {category="none", event="BTStatus", title=_("Bluetooth Status"), general=true})
     Dispatcher:registerAction("full_bluetooth_setup_action", {category="none", event="BTFullBluetoothSetup", title=_("Full Bluetooth Setup"), general=true})
+    Dispatcher:registerAction("bt_status_action", {category="none", event="BTStatus", title=_("Bluetooth Status"), general=true})
     Dispatcher:registerAction("wifi_up_and_bluetooth_on_action", {category="none", event="BTWifiUpAndBluetoothOn", title=_("WiFi Up & Bluetooth On"), general=true})
 end
 
@@ -1663,7 +1663,7 @@ function Bluetooth:onResume()
             local result = self:turnOnBluetoothCommands()
             if self:isBluetoothOn() then
                 logger.info("Bluetooth: BT restored after resume")
-                -- Start polling for controller auto-reconnect
+                -- Start polling for device auto-reconnect
                 self:startUhidPoll()
                 -- Try to reconnect to saved device
                 local mac, name = self:getSavedDeviceMAC()
@@ -2092,7 +2092,7 @@ function Bluetooth:init()
             logger.info("Bluetooth: opened " .. #opened
                 .. " input device(s) at startup")
         end
-        -- Start polling for controller auto-reconnect if BT is on
+        -- Start polling for device auto-reconnect if BT is on
         if self:isBluetoothOn() then
             self:startUhidPoll()
         end
@@ -4530,7 +4530,7 @@ function Bluetooth:onBluetoothOn()
             config_note = _("\n(Using default config)")
         end
         self:popup(_("Bluetooth turned on.") .. config_note)
-        -- Start polling for controller auto-reconnect
+        -- Start polling for device auto-reconnect
         self:startUhidPoll()
     else
         -- Truncate long results to avoid huge popups
