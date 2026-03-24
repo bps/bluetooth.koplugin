@@ -31,6 +31,7 @@ local Bluetooth = InputContainer:extend{
     _watching = false,
     _watch_path = nil,
     _watch_inode = nil,
+    _uhid_poll_active = false,
 }
 
 -- Input device paths per device model
@@ -768,6 +769,79 @@ function Bluetooth:openAllMTKInputDevices()
     end
     
     return opened, errors
+end
+
+function Bluetooth:startUhidPoll()
+    -- Poll for the saved BT device to reconnect. The MTK Bluedroid
+    -- stack auto-reconnects trusted paired devices during discovery,
+    -- so we run brief discovery scans until a uhid device appears.
+    if not self:isMTKDevice() then return end
+    if self._uhid_poll_active then return end
+    
+    local mac = self:getSavedDeviceMAC()
+    if not mac then return end
+    
+    self._uhid_poll_active = true
+    
+    -- Ensure device is trusted so the stack auto-connects during discovery
+    local device_path = self:buildMTKDevicePath(mac)
+    if device_path then
+        self:trustMTKDevice(device_path, true)
+    end
+    
+    local plugin = self
+    local function poll()
+        if not plugin._uhid_poll_active then return end
+        
+        -- Check if uhid devices appeared (controller reconnected)
+        local devices = plugin:detectMTKBluetoothInputDevices()
+        if #devices > 0 then
+            plugin:updateInputDevicePath()
+            local opened = plugin:openAllMTKInputDevices()
+            if #opened > 0 then
+                logger.info("Bluetooth: controller auto-connected, opened "
+                    .. #opened .. " input device(s)")
+                plugin:stopUhidPoll()
+                return
+            end
+        end
+        
+        -- Run a brief discovery scan — on MTK, this triggers
+        -- auto-reconnect for trusted paired devices
+        plugin:startMTKDiscovery()
+        UIManager:scheduleIn(3, function()
+            plugin:stopMTKDiscovery()
+            
+            if not plugin._uhid_poll_active then return end
+            
+            -- Check again after discovery
+            local devs = plugin:detectMTKBluetoothInputDevices()
+            if #devs > 0 then
+                plugin:updateInputDevicePath()
+                local opened = plugin:openAllMTKInputDevices()
+                if #opened > 0 then
+                    logger.info("Bluetooth: controller connected via discovery, opened "
+                        .. #opened .. " input device(s)")
+                    plugin:stopUhidPoll()
+                    return
+                end
+            end
+            
+            -- Schedule next attempt — keep it tight since the
+            -- controller sleeps after ~30s without a connection
+            UIManager:scheduleIn(2, poll)
+        end)
+    end
+    
+    UIManager:scheduleIn(2, poll)
+    logger.info("Bluetooth: auto-reconnect polling started")
+end
+
+function Bluetooth:stopUhidPoll()
+    if self._uhid_poll_active then
+        logger.info("Bluetooth: auto-reconnect polling stopped")
+    end
+    self._uhid_poll_active = false
 end
 
 -- Common Linux input event key codes for reference
@@ -1531,6 +1605,88 @@ function Bluetooth:onBTBluetoothOffAndSleep()
     end)
 end
 
+function Bluetooth:onSuspend()
+    -- On MTK devices, turn off Bluetooth before suspend to prevent the
+    -- kernel BT driver from blocking suspend. If BT is left on, the
+    -- MTK driver holds a wakelock that causes repeated "kernel refused
+    -- to enter suspend" failures, wedging the driver so badly that even
+    -- a BT off/on cycle can't recover — only a full reboot helps.
+    if self:isMTKDevice() and self.is_bluetooth_on then
+        logger.info("Bluetooth: turning off BT before suspend (MTK)")
+        self._bt_was_on_before_suspend = true
+        self:turnOffBluetooth()
+    else
+        self._bt_was_on_before_suspend = false
+    end
+end
+
+function Bluetooth:onResume()
+    -- If we turned BT off before suspend, turn it back on and reconnect
+    if self._bt_was_on_before_suspend then
+        logger.info("Bluetooth: restoring BT after resume (MTK)")
+        self._bt_was_on_before_suspend = false
+        
+        -- Schedule with a delay to let the system settle after wake
+        UIManager:scheduleIn(2, function()
+            local result = self:turnOnBluetoothCommands()
+            if self:isBluetoothOn() then
+                logger.info("Bluetooth: BT restored after resume")
+                -- Try to reconnect to saved device
+                local mac, name = self:getSavedDeviceMAC()
+                if mac then
+                    UIManager:scheduleIn(1, function()
+                        self:connectToSavedDevice()
+                    end)
+                end
+            else
+                logger.warn("Bluetooth: failed to restore BT after resume: " .. (result or ""))
+            end
+        end)
+    end
+end
+
+function Bluetooth:onSuspend()
+    -- On MTK devices, turn off Bluetooth before suspend to prevent the
+    -- kernel BT driver from blocking suspend. If BT is left on, the
+    -- MTK driver holds a wakelock that causes repeated "kernel refused
+    -- to enter suspend" failures, wedging the driver so badly that even
+    -- a BT off/on cycle can't recover — only a full reboot helps.
+    if self:isMTKDevice() and self.is_bluetooth_on then
+        logger.info("Bluetooth: turning off BT before suspend (MTK)")
+        self._bt_was_on_before_suspend = true
+        self:turnOffBluetooth()
+    else
+        self._bt_was_on_before_suspend = false
+    end
+end
+
+function Bluetooth:onResume()
+    -- If we turned BT off before suspend, turn it back on and reconnect
+    if self._bt_was_on_before_suspend then
+        logger.info("Bluetooth: restoring BT after resume (MTK)")
+        self._bt_was_on_before_suspend = false
+        
+        -- Schedule with a delay to let the system settle after wake
+        UIManager:scheduleIn(2, function()
+            local result = self:turnOnBluetoothCommands()
+            if self:isBluetoothOn() then
+                logger.info("Bluetooth: BT restored after resume")
+                -- Start polling for controller auto-reconnect
+                self:startUhidPoll()
+                -- Try to reconnect to saved device
+                local mac, name = self:getSavedDeviceMAC()
+                if mac then
+                    UIManager:scheduleIn(1, function()
+                        self:connectToSavedDevice()
+                    end)
+                end
+            else
+                logger.warn("Bluetooth: failed to restore BT after resume: " .. (result or ""))
+            end
+        end)
+    end
+end
+
 function Bluetooth:onBTFullBluetoothSetup()
     self:onFullBluetoothSetup()
 end
@@ -1815,6 +1971,10 @@ function Bluetooth:init()
         if #opened > 0 then
             logger.info("Bluetooth: opened " .. #opened
                 .. " input device(s) at startup")
+        end
+        -- Start polling for controller auto-reconnect if BT is on
+        if self:isBluetoothOn() then
+            self:startUhidPoll()
         end
     end
 end
@@ -4244,6 +4404,8 @@ function Bluetooth:onBluetoothOn()
             config_note = _("\n(Using default config)")
         end
         self:popup(_("Bluetooth turned on.") .. config_note)
+        -- Start polling for controller auto-reconnect
+        self:startUhidPoll()
     else
         -- Truncate long results to avoid huge popups
         local short_result = result or ""
@@ -4269,6 +4431,9 @@ function Bluetooth:onBluetoothOff()
 end
 
 function Bluetooth:turnOffBluetooth()
+    -- Stop polling for new devices
+    self:stopUhidPoll()
+    
     -- Check if we're on an MTK device - use D-Bus instead
     if self:isMTKDevice() then
         self:turnOffMTKBluetooth()
