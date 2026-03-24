@@ -775,6 +775,8 @@ function Bluetooth:startUhidPoll()
     -- Poll for the saved BT device to reconnect. The MTK Bluedroid
     -- stack auto-reconnects trusted paired devices during discovery,
     -- so we run brief discovery scans until a uhid device appears.
+    -- Stops after 60 seconds to avoid draining the battery if the
+    -- controller is off (it sleeps after ~30s without a connection).
     if not self:isMTKDevice() then return end
     if self._uhid_poll_active then return end
     
@@ -790,8 +792,19 @@ function Bluetooth:startUhidPoll()
     end
     
     local plugin = self
+    local start_time = os.time()
+    local max_duration = 60  -- seconds
+    
     local function poll()
         if not plugin._uhid_poll_active then return end
+        
+        -- Time limit — stop scanning to save battery
+        if os.time() - start_time > max_duration then
+            logger.info("Bluetooth: auto-reconnect timed out after "
+                .. max_duration .. "s")
+            plugin:stopUhidPoll()
+            return
+        end
         
         -- Check if uhid devices appeared (controller reconnected)
         local devices = plugin:detectMTKBluetoothInputDevices()
@@ -1603,46 +1616,6 @@ function Bluetooth:onBTBluetoothOffAndSleep()
     UIManager:scheduleIn(1, function()
         UIManager:suspend()
     end)
-end
-
-function Bluetooth:onSuspend()
-    -- On MTK devices, turn off Bluetooth before suspend to prevent the
-    -- kernel BT driver from blocking suspend. If BT is left on, the
-    -- MTK driver holds a wakelock that causes repeated "kernel refused
-    -- to enter suspend" failures, wedging the driver so badly that even
-    -- a BT off/on cycle can't recover — only a full reboot helps.
-    if self:isMTKDevice() and self.is_bluetooth_on then
-        logger.info("Bluetooth: turning off BT before suspend (MTK)")
-        self._bt_was_on_before_suspend = true
-        self:turnOffBluetooth()
-    else
-        self._bt_was_on_before_suspend = false
-    end
-end
-
-function Bluetooth:onResume()
-    -- If we turned BT off before suspend, turn it back on and reconnect
-    if self._bt_was_on_before_suspend then
-        logger.info("Bluetooth: restoring BT after resume (MTK)")
-        self._bt_was_on_before_suspend = false
-        
-        -- Schedule with a delay to let the system settle after wake
-        UIManager:scheduleIn(2, function()
-            local result = self:turnOnBluetoothCommands()
-            if self:isBluetoothOn() then
-                logger.info("Bluetooth: BT restored after resume")
-                -- Try to reconnect to saved device
-                local mac, name = self:getSavedDeviceMAC()
-                if mac then
-                    UIManager:scheduleIn(1, function()
-                        self:connectToSavedDevice()
-                    end)
-                end
-            else
-                logger.warn("Bluetooth: failed to restore BT after resume: " .. (result or ""))
-            end
-        end)
-    end
 end
 
 function Bluetooth:onSuspend()
